@@ -12,7 +12,9 @@ ENV PYTHONUNBUFFERED=1 \
     CONFIG_DIR=/app/config \
     REGISTRY_PATH=/app/config/adapters.json \
     MODEL_CONFIG_PATH=/app/config/model_config.json \
-    EXAMPLE_FILE=/app/examples/mixed_batch.txt
+    EXAMPLE_FILE=/app/examples/mixed_batch.txt \
+    GROUP_DELAY_MS=500 \
+    GROUP_DELAY_MAX_MS=10000
 
 WORKDIR /app
 

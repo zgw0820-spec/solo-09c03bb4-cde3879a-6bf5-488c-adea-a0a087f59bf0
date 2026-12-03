@@ -28,3 +28,12 @@ PORT: int = int(os.environ.get("PORT", "8000"))
 # 单次提交允许的最大行数（防止粘贴超大文本拖垮线程池）
 MAX_ROWS: int = int(os.environ.get("MAX_ROWS", "2000"))
 MAX_TEXT_BYTES: int = int(os.environ.get("MAX_TEXT_BYTES", str(8 * 1024 * 1024)))
+
+# 逐组流式出分时，两个产线组之间的演示延时（毫秒）。
+# 仅用于让“一组算完就填回原行”的过程肉眼可见；0 = 不额外等待。
+# 网页提交时可用 group_delay_ms 逐请求覆盖（上限 GROUP_DELAY_MAX_MS）。
+GROUP_DELAY_MS: float = float(os.environ.get("GROUP_DELAY_MS", "500"))
+GROUP_DELAY_MAX_MS: float = float(os.environ.get("GROUP_DELAY_MAX_MS", "10000"))
+
+# 流式管线：除“正在发送的一组”外，最多提前计算的组数（固定为 1，保留配置位便于核对）。
+STREAM_PREFETCH_GROUPS: int = int(os.environ.get("STREAM_PREFETCH_GROUPS", "1"))

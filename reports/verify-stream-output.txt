@@ -1,0 +1,99 @@
+流式核对开始 2026-12-03 20:36:05
+Python 3.11.2 | root=/workspace
+
+==============================================================================
+1. 进程内流式管线 vs 原阻塞接口（分数/行序/计数完全一致）
+==============================================================================
+  [PASS] 准备阶段解析出 8 行、4 个产线组 — ['SMT-A1', 'ASSY-B2', 'PACK-C3', 'UNKNOWN-D9']
+  [PASS] 流式准备仍只做 1 次底模前向
+  [PASS] 解析失败行（#8 维度错）在首帧前已隔离
+  [PASS] 收尾结果 5 成功 / 3 失败 — ok=5 failed=3
+  [PASS] 收尾计数与旧接口一致（base=1 loads=2 事件失败=2）
+  [PASS] 行序严格 1..8 且逐行 ok/错误码一致
+  [PASS] 行#1 流式分数与旧接口逐位一致（logits Δ=0.0e+00） — pred=正常 score=0.989292
+  [PASS] 行#2 流式分数与旧接口逐位一致（logits Δ=0.0e+00） — pred=划痕 score=0.939552
+  [PASS] 行#3 流式分数与旧接口逐位一致（logits Δ=0.0e+00） — pred=凹陷 score=0.990570
+  [PASS] 行#5 流式分数与旧接口逐位一致（logits Δ=0.0e+00） — pred=污渍 score=0.982923
+  [PASS] 行#6 流式分数与旧接口逐位一致（logits Δ=0.0e+00） — pred=正常 score=0.984075
+  [PASS] 全部成功行 logits 与旧接口最大差为 0（同一计算路径） — max Δ=0.00e+00
+  [PASS] 每个组算完后单槽均为空（apply_detached 释放） — [None, None, None, None]
+
+==============================================================================
+2. 有界预取时间线：发送第 i 组期间最多提前算第 i+1 组，槽位不被发送占用
+==============================================================================
+  [PASS] 消费者取到组 0（SMT-A1）
+  [PASS] 消费者取到组 1（ASSY-B2）
+  [PASS] 消费者取到组 2（PACK-C3）
+  [PASS] 消费者取到组 3（UNKNOWN-D9）
+  [PASS] 预取深度 ≤1：G(i+2) 开工不早于 G(i+1) 被消费者取走 — G2.start=0.251s >= G1.get=0.251s -> True; G3.start=0.501s >= G2.get=0.501s -> True
+  [PASS] 4 个组的 compute_end 均在槽位清空后记录 — [(0, None), (1, None), (2, None), (3, None)]
+  [PASS] 慢消费模拟墙钟符合预期（4 次取组间隔 0.25s） — last q_get at 0.752s
+  管线轨迹（相对秒）：
+    +  0.000s compute_start  gi=0 SMT-A1 
+    +  0.001s compute_end    gi=0 SMT-A1 slot=None
+    +  0.001s q_put          gi=0  
+    +  0.001s q_get          gi=0  
+    +  0.001s compute_start  gi=1 ASSY-B2 
+    +  0.001s compute_end    gi=1 ASSY-B2 slot=None
+    +  0.001s q_put          gi=1  
+    +  0.251s q_get          gi=1  
+    +  0.251s compute_start  gi=2 PACK-C3 
+    +  0.252s compute_end    gi=2 PACK-C3 slot=None
+    +  0.252s q_put          gi=2  
+    +  0.501s q_get          gi=2  
+    +  0.501s compute_start  gi=3 UNKNOWN-D9 
+    +  0.501s compute_end    gi=3 UNKNOWN-D9 slot=None
+    +  0.501s q_put          gi=3  
+    +  0.752s q_get          gi=3  
+
+==============================================================================
+3. 消费端断开/取消：已开工组算完，之后不再启动新 LoRA 组
+==============================================================================
+  [PASS] 取消前已收到第 0 组 SMT-A1
+  [PASS] 第 1 组已开工（计算窗口中触发取消）
+  [PASS] 已开工的第 1 组完成计算（compute_end gi=1） — [('compute_start', 0), ('compute_end', 0), ('q_put', 0), ('pipeline_start', None), ('q_get', 0), ('compute_start', 1), ('compute_end', 1), ('q_put', 1), ('skip_canceled', 2)]
+  [PASS] 取消后第 2/3 组（gi=2,3）从未开工 — compute_started gi=[0, 1]
+  [PASS] worker 线程已退出
+  取消轨迹：[('compute_start', 0), ('compute_end', 0), ('q_put', 0), ('pipeline_start', None), ('q_get', 0), ('compute_start', 1), ('compute_end', 1), ('q_put', 1), ('skip_canceled', 2)]
+
+流式核对用 uvicorn 已就绪 (pid=1060, port=8772, GROUP_DELAY_MS=150)
+
+==============================================================================
+4. 真实 uvicorn 流式 HTTP（127.0.0.1:8772，服务端 GROUP_DELAY_MS=150）
+==============================================================================
+  [PASS] GET / 页面 200 且包含流式/停止/中断契约 — status=200 len=34169
+  [PASS] /api/state 暴露组间延时默认值 150ms 与预取深度 1 — {'group_delay_ms': 150.0, 'stream_prefetch_groups': 1}
+  [PASS] NDJSON 状态 200 且帧序为 start + 4 group + done — ['batch_start', 'group_result', 'group_result', 'group_result', 'group_result', 'batch_done']
+  [PASS] batch_start 声明 4 组/8 行/底模 1 次/延时 0
+  [PASS] 首帧携带解析失败行 #8
+  [PASS] 4 个组帧顺序与产线正确
+  [PASS] 组帧覆盖全部 7 个有效行（1-7），与首帧 #8 合起来是 1..8 — [1, 2, 3, 4, 5, 6, 7]
+  [PASS] 坏权重/未注册分别落在 #4/#7 — {1: None, 2: None, 5: None, 3: None, 6: None, 4: 'ADAPTER_SHAPE', 7: 'ADAPTER_NOT_CONFIGURED'}
+  [PASS] batch_done 收尾统计 5/3、base=1、loads=2、事件 4 个
+  [PASS] 流式批次使服务累计底模前向 +1（每批仍只一次） — before=0 after=1
+  [PASS] batch_done 与原 /api/predict/text 响应逐行同构且分数逐位一致 — max logits Δ=0.00e+00
+  [PASS] 不传延时参数时使用服务端 GROUP_DELAY_MS=150（首帧声明 150）
+  [PASS] 组间到达间隔体现演示延时（3 个间隔均 ≥90ms，总跨度 ≥0.35s） — gaps_ms=[151.0, 150.7, 150.3] span=452ms wall=0.46s
+  [PASS] group_delay_ms 超上限返回 422 — status=422
+  [PASS] 空文本流式请求返回 400（与旧接口一致） — status=400
+  [PASS] POST /api/predict/stream（JSON rows）同样产出 start+2group+done 且坏权重行失败 — types=['batch_start', 'group_result', 'group_result', 'batch_done']
+  [PASS] 慢接收客户端收齐 6 帧并以 batch_done 收尾 — ['batch_start', 'group_result', 'group_result', 'group_result', 'group_result', 'batch_done']
+  [PASS] 慢接收实际拉开了接收时长（>1.0s，证明背压/节奏真实存在） — slow span=2.60s state_samples=82
+  慢接收期间 /api/state 采样 82 次，非空驻留 0 次：[]
+  [PASS] 慢接收期间状态采样以空槽为主（发送等待不驻留 LoRA） — non_none=0/82
+  [PASS] 服务端日志中慢接收批每个组均 slot_after=EMPTY — group log lines=4
+  断开批 6c35d7262d154b14 服务端日志：
+    : stream batch=6c35d7262d154b14 mode=text groups=4 rows=8 delay_ms=500
+    .stream: stream batch=6c35d7262d154b14 group=1/4 line=SMT-A1 state=loaded rows=3 compute_ms=1.199 slot_after=EMPTY
+    .stream: stream batch=6c35d7262d154b14 察觉客户端断开，取消本批后续 LoRA 组
+    .stream: stream batch=6c35d7262d154b14 响应任务被取消（客户端停止接收）
+    .stream: stream batch=6c35d7262d154b14 在组间延时中察觉取消，剩余组不再启动
+  [PASS] 断开批只启动了第 1 组（group=1/4），第 2-4 组从未开工 — ['batch=6c35d7262d154b14 group=1/4 line=SMT-A1 state=loaded rows=3 compute_ms=1.19']
+  [PASS] 服务端记录了察觉断开并取消后续组
+  [PASS] 断开后服务健康且新的流式批次完整完成 — health=200 last=batch_done
+
+==============================================================================
+核对汇总
+==============================================================================
+PASS=48  FAIL=0
+帧样例已写入 /workspace/reports/stream_frames_sample.jsonl；服务器日志 /workspace/reports/uvicorn-stream.log

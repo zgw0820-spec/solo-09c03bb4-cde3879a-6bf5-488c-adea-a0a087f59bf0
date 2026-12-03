@@ -32,7 +32,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from .config import MODEL_CONFIG_PATH, REGISTRY_PATH, WEIGHTS_DIR
+from .config import MODEL_CONFIG_PATH, REGISTRY_PATH, WEIGHTS_DIR, GROUP_DELAY_MS, GROUP_DELAY_MAX_MS
 from .parsing import ParsedRow
 
 
@@ -73,6 +73,46 @@ def softmax(z: np.ndarray) -> np.ndarray:
     z = z - np.max(z, axis=-1, keepdims=True)
     e = np.exp(z)
     return e / np.sum(e, axis=-1, keepdims=True)
+
+
+@dataclass
+class GroupPlan:
+    """一个产线组：同一 line 的全部有效行；items 为 (在 valid 堆叠矩阵中的位置, 解析行)。"""
+
+    index: int
+    line: str
+    items: list[tuple[int, ParsedRow]]
+
+
+@dataclass
+class PreparedBatch:
+    """流式批次的准备结果：解析 + 逐行失败隔离 + 本批唯一一次底模前向均已完成。
+
+    之后每个 GroupPlan 可独立计算，组间互不依赖；base_logits 的行下标对应
+    valid 列表位置（与 _run() 中一次堆叠的下标口径完全一致）。
+    """
+
+    batch_id: str
+    mode: str
+    parsed: list[ParsedRow]
+    rows_out: list[Optional[dict[str, Any]]]  # 长度=行数；准备阶段只填入解析失败行
+    valid: list[ParsedRow]
+    base_logits: Optional[np.ndarray]
+    base_forward_count: int
+    groups: list[GroupPlan]
+    started_perf: float
+
+
+@dataclass
+class GroupOutcome:
+    """一个产线组的计算结果（可直接序列化为 group_result 事件 / 填入原输入行）。"""
+
+    index: int
+    line: str
+    event: dict[str, Any]
+    rows: list[dict[str, Any]]
+    compute_ms: float
+    resident_after: Optional[str]
 
 
 class Stats:
@@ -311,6 +351,52 @@ class AdapterManager:
             )
             return delta, event
 
+    def apply_detached(self, line: str, X: np.ndarray) -> tuple[Optional[np.ndarray], dict[str, Any]]:
+        """流式逐组路径专用：数值路径与 apply() 完全一致，但算完立即腾出单槽。
+
+        加载/校验/计算仍在同一把锁内串行（单槽不变量、加载串行度不变）；
+        区别是 delta 生成后（Adapter 数组已不再被需要）把 ``_resident`` 置空，
+        于是“把本组结果通过网络发给慢客户端”的等待期间，LoRA 槽不被本组占用，
+        其他批次/下一组可以立刻使用槽位。加载失败时不改动当前驻留，
+        与 apply() 的“坏权重不污染单槽”语义保持一致。
+        """
+        event: dict[str, Any] = {"line": line, "label": self.registry.get(line, {}).get("label")}
+        with self._lock:
+            if self._resident is not None and self._resident.line == line:
+                adapter = self._resident
+                state = "resident_hit"
+                self.stats.inc_resident_hit()
+            else:
+                spec = self.registry.get(line)
+                if spec is None:
+                    self.stats.inc_adapter_failure()
+                    event.update(state="failed", error_code="ADAPTER_NOT_CONFIGURED",
+                                 error=f"产线 '{line}' 未在 adapters.json 注册 LoRA 权重")
+                    return None, event
+                try:
+                    adapter = self._load_adapter_locked(line, spec)
+                except AdapterError as exc:
+                    self.stats.inc_adapter_failure()
+                    event.update(state="failed", error_code=exc.code, error=exc.message,
+                                 file=spec.get("file"))
+                    return None, event
+                self._resident = adapter
+                state = "loaded"
+                self.stats.inc_adapter_load()
+
+            delta = adapter.delta_logits(X)
+            event.update(
+                state=state,
+                rank=adapter.rank,
+                alpha=adapter.alpha,
+                scale=adapter.scale,
+                file=adapter.file,
+                array_bytes=adapter.array_bytes(),
+            )
+            # ★ 本组计算已结束：立即释放唯一 LoRA 槽；之后的排队/网络发送不占槽 ★
+            self._resident = None
+            return delta, event
+
 
 class InferenceService:
     """组装底模 + 单槽适配器管理器，提供文本/JSON 两种批处理入口。"""
@@ -480,6 +566,128 @@ class InferenceService:
         parsed = rows_from_json(rows, self.dim)
         return self._run(parsed, mode="json")
 
+    # ---- 流式逐组路径：准备（含唯一一次底模前向）→ 逐组计算 → 汇总成与旧接口同构的结果 ----
+    def prepare_batch(self, parsed: list[ParsedRow], mode: str) -> PreparedBatch:
+        """解析结果 → 行级隔离 → 全部有效行一次底模前向 → 按产线分组（保留首次出现顺序）。"""
+        started = time.perf_counter()
+        batch_id = uuid.uuid4().hex[:16]
+        rows_out: list[Optional[dict[str, Any]]] = [None] * len(parsed)
+        valid: list[ParsedRow] = []
+        for p in parsed:
+            if p.features is None:
+                rows_out[p.seq - 1] = self._failed_row(
+                    p.seq, p.line, p.error_code or "PARSE_ERROR", p.error or "解析失败")
+            else:
+                valid.append(p)
+
+        base_logits: Optional[np.ndarray] = None
+        base_forward_count = 0
+        groups: list[GroupPlan] = []
+        if valid:
+            # ★ 与 _run() 完全相同的唯一一次底模前向：本批所有有效行堆叠成一个矩阵 ★
+            X = np.stack([np.asarray(p.features, dtype=np.float64) for p in valid])
+            base_logits = self.base.forward(X)
+            self.stats.inc_base_forward()
+            base_forward_count = 1
+
+            gmap: OrderedDict[str, list[tuple[int, ParsedRow]]] = OrderedDict()
+            for pos, p in enumerate(valid):
+                gmap.setdefault(p.line or "", []).append((pos, p))
+            for gi, (line, items) in enumerate(gmap.items()):
+                groups.append(GroupPlan(index=gi, line=line, items=items))
+
+        return PreparedBatch(
+            batch_id=batch_id, mode=mode, parsed=parsed, rows_out=rows_out,
+            valid=valid, base_logits=base_logits, base_forward_count=base_forward_count,
+            groups=groups, started_perf=started,
+        )
+
+    def prepare_text(self, text: str, mode: str = "stream-text") -> PreparedBatch:
+        from .parsing import parse_paste_text
+        return self.prepare_batch(parse_paste_text(text, self.dim), mode=mode)
+
+    def prepare_rows(self, rows: list[dict[str, Any]], mode: str = "stream-json") -> PreparedBatch:
+        from .parsing import rows_from_json
+        return self.prepare_batch(rows_from_json(rows, self.dim), mode=mode)
+
+    def compute_group(self, prep: PreparedBatch, group_index: int) -> GroupOutcome:
+        """计算一个产线组：LoRA 增量 + 与底模对应行相加 + softmax，产出可直接展示的行结果。
+
+        数学口径与 _run() 逐组循环完全一致（同一 base_logits 下标、同一 Adapter 计算），
+        因此流式逐组分数与一次性 JSON 接口逐行相同。
+        """
+        g = prep.groups[group_index]
+        t0 = time.perf_counter()
+        Xg = np.stack([np.asarray(p.features, dtype=np.float64) for _, p in g.items])
+        delta, event = self.manager.apply_detached(g.line, Xg)
+        compute_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+        rows: list[dict[str, Any]] = []
+        if delta is None:
+            for _, p in g.items:
+                rows.append(self._failed_row(
+                    p.seq, p.line, event.get("error_code", "ADAPTER_ERROR"),
+                    event.get("error", "适配器处理失败"), event=event))
+        else:
+            assert prep.base_logits is not None
+            for j, (pos, p) in enumerate(g.items):
+                z = prep.base_logits[pos] + delta[j]
+                rows.append(self._ok_row(p.seq, p, z, event))
+
+        return GroupOutcome(
+            index=group_index, line=g.line, event=event, rows=rows,
+            compute_ms=compute_ms, resident_after=self.manager.resident_line,
+        )
+
+    @staticmethod
+    def event_view(event: dict[str, Any]) -> dict[str, Any]:
+        """与 _run() 的 adapter_events 元素相同的序列化口径（label 放最后）。"""
+        return {k: v for k, v in event.items() if k != "label"} | {"label": event.get("label")}
+
+    def assemble_result(self, prep: PreparedBatch, outcomes: list[GroupOutcome]) -> dict[str, Any]:
+        """把已完成的组结果拼回严格原行序，汇总成与 process_text/process_rows 同构的响应。
+
+        仅在整批所有组都跑完（准备发送 batch_done 收尾统计）时调用；
+        客户端中途断开时不调用，累计批次计数保持与“完整批次”口径一致。
+        """
+        rows_out: list[Optional[dict[str, Any]]] = list(prep.rows_out)
+        events: list[dict[str, Any]] = []
+        load_count = 0
+        for out in outcomes:
+            events.append(out.event)
+            if out.event.get("state") == "loaded":
+                load_count += 1
+            for row in out.rows:
+                rows_out[row["seq"] - 1] = row
+
+        ok_count = sum(1 for r in rows_out if r is not None and r["ok"])
+        total = len(prep.parsed)
+        self.stats.record_batch(total, ok_count, total - ok_count)
+        elapsed_ms = round((time.perf_counter() - prep.started_perf) * 1000.0, 3)
+        resident = self.manager.snapshot()
+        return {
+            "batch_id": prep.batch_id,
+            "mode": prep.mode,
+            "stream": True,
+            "feature_dim": self.dim,
+            "num_classes": self.base.num_classes,
+            "classes": self.base.classes,
+            "class_labels_zh": self.base.labels_zh,
+            "total_rows": total,
+            "ok_rows": ok_count,
+            "failed_rows": total - ok_count,
+            "elapsed_ms": elapsed_ms,
+            "base_forward_count": prep.base_forward_count,
+            "adapter_load_count": load_count,
+            "adapter_load_failures": sum(1 for e in events if e["state"] == "failed"),
+            "adapter_events": [self.event_view(e) for e in events],
+            "rows": rows_out,
+            "counters": self.stats.snapshot(),
+            "resident": resident,
+            "group_count": len(prep.groups),
+            "group_compute_ms": [o.compute_ms for o in outcomes],
+        }
+
     def predict_single(self, line: str, features: list[float]) -> dict[str, Any]:
         """单跑参考路径：一行特征走完整模型，用于与批量结果逐行比对。"""
         x = np.asarray(features, dtype=np.float64)
@@ -509,6 +717,9 @@ class InferenceService:
             "base_weight_file": self.base.file,
             "weights_dir": str(self.weights_dir),
             "registry_path": str(self.registry_path),
+            "group_delay_ms": GROUP_DELAY_MS,
+            "group_delay_max_ms": GROUP_DELAY_MAX_MS,
+            "stream_prefetch_groups": 1,
             "counters": self.stats.snapshot(),
             "resident": self.manager.snapshot(),
             "registry": self.manager.registry_view(),

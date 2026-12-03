@@ -1,0 +1,28 @@
+
+=== 场景 A：完整逐组出分（group_delay_ms=0）===
+  [PASS] 收尾后结果表 5 行成功 — row-ok=5
+  [PASS] 收尾后结果表 3 行失败 — row-fail=3
+  [PASS] 本批底模前向卡片=1 — 1
+  [PASS] 本批加载卡片=2 — 2
+  [PASS] #4 PACK-C3 显示 ADAPTER_SHAPE — 4PACK-C3包装三线● 失败———适配器不可用lora_pack_c3_bad.npzADAPTER_SHAPE 产线 'PACK-C3' 的 LoRA 形状校验失败（lora_pack_c3_bad.npz）：A.shape[0]=2
+  [PASS] #7 UNKNOWN-D9 显示 ADAPTER_NOT_CONFIGURED — 7UNKNOWN-D9● 失败———适配器不可用ADAPTER_NOT_CONFIGURED 产线 'UNKNOWN-D9' 未在 adapters.json 注册 LoRA 权重
+  [PASS] #8 维度错显示 PARSE_DIM_MISMATCH — 8SMT-A1SMT 贴片一线● 失败———未进入适配器计算PARSE_DIM_MISMATCH 特征维度为 3，底模要求 16 维；请检查是否漏写/多写数值
+  [PASS] #1 显示预测置信度百分比 — 1SMT-A1SMT 贴片一线● 成功正常normal98.93%正常 0.989划痕 0.002凹陷 0.004污渍 0.005LoRA r=2lora_sm
+  [PASS] meta 栏出现“已收尾（收到统计）”
+  [PASS] JSON 面板含 batch_done 与完整响应
+  [PASS] 事件条出现 4 个适配器药丸 — pills=4
+
+=== 场景 B：第 1 组出分后点击「停止接收」===
+  停止前 89ms：成功行=3，失败行=1
+  [PASS] 停止前已逐行填入 SMT-A1 的 3 个成功行 — row-ok=3
+  [PASS] 流式期间停止按钮可用
+  [PASS] 结果标签变为“中断 · 已收结果保留” — 中断 · 已收结果保留
+  [PASS] 横幅为 warn 样式且说明手动停止 — banner warn | 已点击「停止接收」（或按 Esc）：页面已中止接收；已收到的 4 行结果全部保留，本批标记为中断。
+  [PASS] 已收的 3 个成功行仍保留在表中 — row-ok=3
+  [PASS] 已收的 #8 失败行仍保留 — row-fail=1
+  [PASS] 未收到的行被标为中断（.row-interrupted，至少 3 行） — row-interrupted=4
+  [PASS] 未收到行状态为“● 未收到” — ["● 未收到","● 未收到","● 未收到","● 未收到"]
+  [PASS] 停止按钮恢复禁用、提交按钮恢复可用 — stop.disabled=true submit.disabled=false
+  [PASS] JSON 面板记录中断原因与已收帧
+
+页面 DOM 试跑汇总：PASS=21 FAIL=0
